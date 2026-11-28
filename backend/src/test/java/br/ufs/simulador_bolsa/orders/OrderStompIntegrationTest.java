@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -18,24 +19,27 @@ import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
-import org.springframework.messaging.converter.JacksonJsonMessageConverter;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
 import org.springframework.messaging.MessageHandler;
+import org.springframework.messaging.converter.JacksonJsonMessageConverter;
 import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.messaging.simp.broker.SimpleBrokerMessageHandler;
-import org.springframework.messaging.support.AbstractSubscribableChannel;
-import org.springframework.messaging.support.ExecutorChannelInterceptor;
+import org.springframework.messaging.simp.config.ChannelRegistration;
+import org.springframework.messaging.simp.config.MessageBrokerRegistry;
 import org.springframework.messaging.simp.stomp.StompFrameHandler;
 import org.springframework.messaging.simp.stomp.StompHeaders;
 import org.springframework.messaging.simp.stomp.StompSession;
 import org.springframework.messaging.simp.stomp.StompSessionHandlerAdapter;
-import org.springframework.web.socket.client.standard.StandardWebSocketClient;
+import org.springframework.messaging.support.ExecutorChannelInterceptor;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.web.socket.WebSocketHttpHeaders;
+import org.springframework.web.socket.client.standard.StandardWebSocketClient;
+import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 import org.springframework.web.socket.messaging.WebSocketStompClient;
 
 import tools.jackson.databind.JsonNode;
@@ -83,8 +87,7 @@ class OrderStompIntegrationTest {
     private TradeRepository tradeRepository;
 
     @Autowired
-    @Qualifier("brokerChannel")
-    private AbstractSubscribableChannel brokerChannel;
+    private SubscriptionObserver subscriptionObserver;
 
     private final List<Long> createdUserIds = new CopyOnWriteArrayList<>();
     private final List<String> createdUsernames = new CopyOnWriteArrayList<>();
@@ -146,20 +149,7 @@ class OrderStompIntegrationTest {
         String subscriptionId = UUID.randomUUID().toString();
         CountDownLatch subscribed = new CountDownLatch(1);
         // O broker simples não envia RECEIPT; aguardamos o registro real da inscrição.
-        var interceptor = new ExecutorChannelInterceptor() {
-            @Override
-            public void afterMessageHandled(Message<?> message, MessageChannel channel,
-                    MessageHandler handler, Exception exception) {
-                var headers = message.getHeaders();
-                if (handler instanceof SimpleBrokerMessageHandler
-                        && SimpMessageHeaderAccessor.getMessageType(headers) == SimpMessageType.SUBSCRIBE
-                        && subscriptionId.equals(SimpMessageHeaderAccessor.getSubscriptionId(headers))
-                        && exception == null) {
-                    subscribed.countDown();
-                }
-            }
-        };
-        brokerChannel.addInterceptor(interceptor);
+        subscriptionObserver.pending.put(subscriptionId, new PendingSubscription(destination.startsWith("/user/"), subscribed));
         try {
             var headers = new StompHeaders();
             headers.setDestination(destination);
@@ -167,7 +157,59 @@ class OrderStompIntegrationTest {
             session.subscribe(headers, collector(sink));
             assertTrue(subscribed.await(5, TimeUnit.SECONDS), "inscrição não registrada: " + destination);
         } finally {
-            brokerChannel.removeInterceptor(interceptor);
+            subscriptionObserver.pending.remove(subscriptionId);
+        }
+    }
+
+    private record PendingSubscription(boolean userDestination, CountDownLatch latch) { }
+
+    @TestConfiguration
+    static class SubscriptionObserver implements WebSocketMessageBrokerConfigurer, ExecutorChannelInterceptor {
+        private final Map<String, PendingSubscription> pending = new ConcurrentHashMap<>();
+
+        @Override
+        public void configureClientInboundChannel(ChannelRegistration registration) {
+            registration.interceptors(this);
+        }
+
+        @Override
+        public void configureMessageBroker(MessageBrokerRegistry registry) {
+            registry.configureBrokerChannel().interceptors(this);
+        }
+
+        @Override
+        public void afterMessageHandled(Message<?> message, MessageChannel channel,
+                MessageHandler handler, Exception exception) {
+            var headers = message.getHeaders();
+            if (!(handler instanceof SimpleBrokerMessageHandler broker) || exception != null
+                    || SimpMessageHeaderAccessor.getMessageType(headers) != SimpMessageType.SUBSCRIBE) {
+                return;
+            }
+
+            String subscriptionId = SimpMessageHeaderAccessor.getSubscriptionId(headers);
+            String sessionId = SimpMessageHeaderAccessor.getSessionId(headers);
+            String destination = SimpMessageHeaderAccessor.getDestination(headers);
+            if (subscriptionId == null || sessionId == null || destination == null) {
+                return;
+            }
+
+            PendingSubscription subscription = pending.get(subscriptionId);
+            if (subscription == null) {
+                return;
+            }
+            MessageChannel expectedChannel = subscription.userDestination()
+                    ? broker.getBrokerChannel() : broker.getClientInboundChannel();
+            if (channel != expectedChannel) {
+                return;
+            }
+
+            var probe = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
+            probe.setDestination(destination);
+            var matches = broker.getSubscriptionRegistry().findSubscriptions(
+                    MessageBuilder.createMessage(new byte[0], probe.getMessageHeaders()));
+            if (matches.getOrDefault(sessionId, List.of()).contains(subscriptionId)) {
+                subscription.latch().countDown();
+            }
         }
     }
 
@@ -317,6 +359,7 @@ class OrderStompIntegrationTest {
                 observerSession.send("/app/assets/list", Map.of());
                 JsonNode initialList = waitFor(observerReplies, m -> "ASSET_LIST".equals(m.get("type").asString()));
                 volumeAntes = extractVolume(initialList.get("data"), "MGLU3");
+                assertEquals(0L, volumeAntes);
 
                 // terceiro cliente desconecta antes da negociacao acontecer
                 observerSession.disconnect();
