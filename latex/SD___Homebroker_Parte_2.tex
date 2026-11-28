@@ -71,7 +71,7 @@ A Figura~\ref{fig:arquitetura} mostra os três serviços do Docker Compose. O Ng
 \label{fig:arquitetura}
 \end{figure}
 
-O cadastro e o login usam HTTP. O backend emite um JSON Web Token (JWT), que o cliente apresenta ao abrir a sessão STOMP sobre WebSocket. A sessão identifica o investidor para que o servidor associe cada consulta e operação à conta autenticada. O servidor valida ativo, lado, quantidade e preço antes de encaminhar uma nova ordem para processamento. A carteira e as ordens seguem por destinos privados. O tópico \texttt{/topic/market} distribui atualizações do livro, negociações e notícias econômicas.
+O cadastro e o login usam HTTP. O backend emite um JSON Web Token (JWT), que o cliente apresenta ao abrir a sessão STOMP sobre WebSocket. A sessão identifica o investidor para que o servidor associe cada consulta e operação à conta autenticada. O servidor valida ativo, lado, quantidade e preço antes de encaminhar uma nova ordem para processamento. A carteira e as ordens seguem por destinos privados, enquanto o tópico \texttt{/topic/market} distribui atualizações do livro, negociações e notícias econômicas. Com esses dados, o Home Broker exibe o livro de ofertas com \textit{spread}, o histórico de ordens e negociações, a variação e o volume de cada ativo, além do patrimônio total e do lucro ou prejuízo da carteira.
 
 \clearpage
 \section{Negociação, persistência e recuperação}
