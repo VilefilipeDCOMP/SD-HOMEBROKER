@@ -69,7 +69,8 @@ public class OrderController {
                     return event("ORDER_CANCEL_REJECTED", order.clientOrderId(), OrderResult.of(order));
                 })
                 .orElseGet(() -> event("ORDER_CANCEL_REJECTED", orderId,
-                        new OrderResult(orderId, null, null, null, null, null, OrderStatus.REJECTED, RejectReason.INVALID_FIELDS)));
+                        new OrderResult(orderId, null, null, null, null, null,
+                                OrderStatus.REJECTED, RejectReason.INVALID_FIELDS, null, null)));
     }
 
     @MessageMapping("/orderbook/snapshot")

@@ -138,7 +138,8 @@ public class OrderRecoveryRunner {
     private boolean restoreFinishedOrder(OrderEntity entity, String username, String ticker, OrderSide side,
                                          long total, long executed) {
         String status = entity.getStatus();
-        if (!"EXECUTADA".equalsIgnoreCase(status)
+        boolean completed = "EXECUTADA".equalsIgnoreCase(status);
+        if (!completed
                 && !"CANCELADA".equalsIgnoreCase(status)
                 && !"REJEITADA".equalsIgnoreCase(status)) {
             return false;
@@ -147,17 +148,16 @@ public class OrderRecoveryRunner {
             return false;
         }
 
+        // Ordens antigas concluídas podem guardar o saldo anterior à última execução.
+        long restoredTotal = completed && executed > 0 ? executed : total;
         BigDecimal price = entity.getPrecoAlvo() != null ? entity.getPrecoAlvo() : BigDecimal.ZERO;
-        Order order = buildRecoveredOrder(entity, username, ticker, side, total, price);
-        long applied = Math.min(Math.max(executed, 0L), total);
+        Order order = buildRecoveredOrder(entity, username, ticker, side, restoredTotal, price);
 
-        if ("EXECUTADA".equalsIgnoreCase(status)) {
-            if (applied > 0) {
-                order.fill(applied);
-            }
+        if (completed) {
+            order.fill(restoredTotal);
         } else if ("CANCELADA".equalsIgnoreCase(status)) {
-            if (applied > 0 && applied < total) {
-                order.fill(applied);
+            if (executed > 0 && executed < total) {
+                order.fill(executed);
             }
             order.cancel();
         } else {

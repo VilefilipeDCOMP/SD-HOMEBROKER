@@ -12,18 +12,24 @@ public record OrderResult(
         Long quantity,
         BigDecimal price,
         OrderStatus status,
-        RejectReason reason
+        RejectReason reason,
+        Long filledQuantity,
+        Long remainingQuantity
 ) {
     public static OrderResult of(Order order) {
-        return new OrderResult(
-                order.orderId(),
-                order.clientOrderId(),
-                order.symbol(),
-                order.side(),
-                order.quantity(),
-                order.price(),
-                order.status(),
-                order.rejectReason());
+        synchronized (order) {
+            return new OrderResult(
+                    order.orderId(),
+                    order.clientOrderId(),
+                    order.symbol(),
+                    order.side(),
+                    order.quantity(),
+                    order.price(),
+                    order.status(),
+                    order.rejectReason(),
+                    order.filledQuantity(),
+                    order.remainingQuantity());
+        }
     }
 
     public static OrderResult rejected(OrderRequest request, RejectReason reason) {
@@ -35,6 +41,8 @@ public record OrderResult(
                 request == null ? null : request.quantity(),
                 request == null ? null : request.price(),
                 OrderStatus.REJECTED,
-                reason);
+                reason,
+                null,
+                null);
     }
 }

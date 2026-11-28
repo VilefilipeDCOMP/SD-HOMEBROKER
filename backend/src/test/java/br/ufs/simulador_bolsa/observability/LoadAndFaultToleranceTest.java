@@ -24,6 +24,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
+import org.springframework.messaging.simp.SimpMessageType;
 
 import br.ufs.simulador_bolsa.auth.entity.User;
 import br.ufs.simulador_bolsa.auth.repository.UserRepository;
@@ -31,6 +33,7 @@ import br.ufs.simulador_bolsa.auth.service.AuthService;
 import br.ufs.simulador_bolsa.market.AssetEntity;
 import br.ufs.simulador_bolsa.orders.MatchingEngine;
 import br.ufs.simulador_bolsa.orders.Order;
+import br.ufs.simulador_bolsa.orders.OrderController;
 import br.ufs.simulador_bolsa.orders.OrderEntity;
 import br.ufs.simulador_bolsa.orders.OrderPersistenceService;
 import br.ufs.simulador_bolsa.orders.OrderProcessor;
@@ -41,12 +44,15 @@ import br.ufs.simulador_bolsa.orders.OrderResult;
 import br.ufs.simulador_bolsa.orders.OrderService;
 import br.ufs.simulador_bolsa.orders.OrderSide;
 import br.ufs.simulador_bolsa.orders.OrderStatus;
+import br.ufs.simulador_bolsa.trades.TradeEntity;
 import br.ufs.simulador_bolsa.trades.TradeRepository;
 import br.ufs.simulador_bolsa.wallet.DatabaseWalletService;
 import br.ufs.simulador_bolsa.wallet.PortfolioEntity;
 import br.ufs.simulador_bolsa.wallet.PortfolioId;
 import br.ufs.simulador_bolsa.wallet.PortfolioRepository;
 import br.ufs.simulador_bolsa.wallet.WalletSnapshot;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
@@ -88,6 +94,9 @@ class LoadAndFaultToleranceTest {
 
     @Autowired
     private OrderRecoveryRunner recoveryRunner;
+
+    @Autowired
+    private OrderController orderController;
 
     @Autowired
     private ObservabilityController observabilityController;
@@ -220,6 +229,7 @@ class LoadAndFaultToleranceTest {
         OrderResult sellAck = orderService.submit(new OrderRequest(
                 sellerName, "partial-sell-" + suffix, "PETR4", OrderSide.SELL, 1L, price));
         Order sellBeforeCrash = awaitOrderStatus(sellAck.orderId(), OrderStatus.FILLED);
+        orderProcessor.awaitIdle();
         assertEquals(OrderStatus.PARTIALLY_FILLED,
                 orderService.findById(buyBeforeCrash.orderId()).orElseThrow().status());
 
@@ -265,16 +275,73 @@ class LoadAndFaultToleranceTest {
         assertEquals(1L, sellAfter.filledQuantity());
         assertTrue(orderService.findByUser(sellerName).stream()
                 .anyMatch(o -> sellBeforeCrash.orderId().equals(o.orderId()) && o.status() == OrderStatus.FILLED));
+        assertHistory(buyerName, buyAck.orderId(), buyClientId, OrderStatus.PARTIALLY_FILLED, 3L, 1L, 2L);
+        assertHistory(sellerName, sellAck.orderId(), sellAck.clientOrderId(), OrderStatus.FILLED, 1L, 1L, 0L);
+        assertEquals(0L, walletService.getReservedShares(sellerName, "PETR4"));
+        assertEquals(List.of(), matchingEngine.getBookSnapshot("PETR4").get("asks"));
 
         OrderResult duplicate = orderService.submit(new OrderRequest(
                 buyerName, buyClientId, "PETR4", OrderSide.BUY, 3L, price));
         assertEquals(buyBeforeCrash.orderId(), duplicate.orderId());
+        orderProcessor.awaitIdle();
         assertEquals(1, orderRepository.findAll().stream()
                 .filter(o -> buyClientId.equals(o.getClientOrderId())).count());
+        assertEquals(bids, matchingEngine.getBookSnapshot("PETR4").get("bids"));
+        assertEquals(0, new BigDecimal("70.00").compareTo(walletService.getReservedBalance(buyerName)));
+        assertEquals(1, tradeRepository.count());
 
         OrderEntity dbBuyAfterRecovery = orderRepository.findById(buyBeforeCrash.databaseId()).orElseThrow();
         assertEquals(2, dbBuyAfterRecovery.getQuantidade());
         assertEquals(1, dbBuyAfterRecovery.getQuantidadeExecutada());
+    }
+
+    @Test
+    void recoveryUsesTradeQuantityForMigratedCompletedOrder() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String buyerName = "buyer_legacy_" + suffix;
+        String sellerName = "seller_legacy_" + suffix;
+        BigDecimal price = new BigDecimal("35.00");
+        authService.register(buyerName, "senha123");
+        authService.register(sellerName, "senha123");
+        User buyer = userRepository.findByUsername(buyerName).orElseThrow();
+        User seller = userRepository.findByUsername(sellerName).orElseThrow();
+        AssetEntity asset = persistenceService.ensureAsset("PETR4");
+
+        // O schema.sql preenche a execução pelo histórico e preserva a quantidade legada.
+        OrderEntity buy = orderRepository.save(OrderEntity.builder()
+                .usuario(buyer).ativo(asset).tipo("COMPRA").status("ABERTA")
+                .quantidade(2).quantidadeExecutada(1).precoAlvo(price).build());
+        OrderEntity sell = orderRepository.save(OrderEntity.builder()
+                .usuario(seller).ativo(asset).tipo("VENDA").status("EXECUTADA")
+                .quantidade(1).quantidadeExecutada(1).precoAlvo(price).build());
+        tradeRepository.save(TradeEntity.builder()
+                .ordemCompra(buy).ordemVenda(sell).ativo(asset)
+                .quantidadeExecutada(1).precoExecutado(price).build());
+
+        recoveryRunner.simulateCrashAndRecover();
+
+        assertHistory(buyerName, buy.getOrderId(), buy.getClientOrderId(), OrderStatus.PARTIALLY_FILLED, 3L, 1L, 2L);
+        assertHistory(sellerName, sell.getOrderId(), sell.getClientOrderId(), OrderStatus.FILLED, 1L, 1L, 0L);
+        assertEquals(1, orderRepository.findById(sell.getId()).orElseThrow().getQuantidade());
+        assertEquals(1, tradeRepository.count());
+    }
+
+    private void assertHistory(String username, String orderId, String clientOrderId, OrderStatus status,
+                               long quantity, long filledQuantity, long remainingQuantity) {
+        SimpMessageHeaderAccessor headers = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
+        headers.setUser(() -> username);
+
+        JsonNode response = JsonMapper.builder().build().valueToTree(orderController.myOrders(headers));
+        assertEquals("ORDER_HISTORY", response.required("type").asString());
+        JsonNode orders = response.required("data");
+        assertEquals(1, orders.size());
+        JsonNode order = orders.required(0);
+        assertEquals(orderId, order.required("orderId").asString());
+        assertEquals(clientOrderId, order.required("clientOrderId").asString());
+        assertEquals(status.name(), order.required("status").asString());
+        assertEquals(quantity, order.required("quantity").asLong());
+        assertEquals(filledQuantity, order.required("filledQuantity").asLong());
+        assertEquals(remainingQuantity, order.required("remainingQuantity").asLong());
     }
 
     @Test
