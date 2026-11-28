@@ -16,7 +16,7 @@ import br.ufs.simulador_bolsa.market.AssetEntity;
 import br.ufs.simulador_bolsa.observability.MarketMetricsService;
 import br.ufs.simulador_bolsa.wallet.DatabaseWalletService;
 
-/** Regressão da recuperação: identidade persistida, saldo reservado e chave por username. */
+/** Regressão da recuperação: total executado/restante, identidade persistida e histórico. */
 class OrderRecoveryRegressionTest {
 
     private static User user(long id, String username) {
@@ -35,8 +35,8 @@ class OrderRecoveryRegressionTest {
                 .usuario(user(7L, "ana"))
                 .ativo(asset())
                 .tipo("COMPRA")
-                .quantidade(6)
-                .quantidadeExecutada(4)
+                .quantidade(2)
+                .quantidadeExecutada(1)
                 .precoAlvo(new BigDecimal("35.00"))
                 .status("ABERTA")
                 .clientOrderId("cid-original")
@@ -44,65 +44,113 @@ class OrderRecoveryRegressionTest {
                 .build();
     }
 
+    private static OrderEntity completedSell() {
+        return OrderEntity.builder()
+                .id(43L)
+                .usuario(user(8L, "vendedor"))
+                .ativo(asset())
+                .tipo("VENDA")
+                .quantidade(0)
+                .quantidadeExecutada(3)
+                .precoAlvo(new BigDecimal("35.00"))
+                .status("EXECUTADA")
+                .clientOrderId("cid-sell")
+                .orderId("order-sell")
+                .build();
+    }
+
+    private static OrderRecoveryRunner runner(OrderRepository repo, OrderService orderService,
+                                              MatchingEngine engine, DatabaseWalletService wallet) {
+        return new OrderRecoveryRunner(
+                repo, mock(OrderPersistenceService.class), orderService, engine, wallet,
+                mock(MarketMetricsService.class));
+    }
+
     @Test
-    void recoveryPreservesPersistedIdsAndReservesOnlyRemainingQuantity() {
+    void recoveryKeepsTotalExecutedAndRemainingForPartialOrder() {
         OrderRepository repo = mock(OrderRepository.class);
-        OrderPersistenceService persistence = mock(OrderPersistenceService.class);
         OrderService orderService = new OrderService(mock(OrderValidator.class), mock(OrderProcessor.class));
         MatchingEngine engine = mock(MatchingEngine.class);
         DatabaseWalletService wallet = mock(DatabaseWalletService.class);
-        MarketMetricsService metrics = mock(MarketMetricsService.class);
 
-        when(repo.findByStatusWithAssetAndUser("ABERTA")).thenReturn(List.of(partialOrder()));
+        when(repo.findAllWithAssetAndUser()).thenReturn(List.of(partialOrder()));
         when(wallet.reserveFunds(anyString(), any())).thenReturn(true);
 
-        OrderRecoveryRunner runner = new OrderRecoveryRunner(
-                repo, persistence, orderService, engine, wallet, metrics);
-        List<Map<String, Object>> recovered = runner.recoverOpenOrders();
+        List<Map<String, Object>> recovered = runner(repo, orderService, engine, wallet).recoverOpenOrders();
 
         assertEquals(1, recovered.size());
         Map<String, Object> item = recovered.getFirst();
         assertEquals("order-uuid-original", item.get("orderId"));
         assertEquals("cid-original", item.get("clientOrderId"));
-        // A coluna quantidade guarda o saldo; a executada fica apenas no banco.
-        assertEquals(6L, item.get("quantity"));
-        assertEquals(4L, item.get("executedQuantity"));
-        assertEquals(6L, item.get("remainingQuantity"));
+        assertEquals(3L, item.get("quantity"));
+        assertEquals(1L, item.get("executedQuantity"));
+        assertEquals(2L, item.get("remainingQuantity"));
+        assertEquals("PARTIALLY_FILLED", item.get("status"));
 
         ArgumentCaptor<Order> restored = ArgumentCaptor.forClass(Order.class);
         verify(engine).restoreOrder(restored.capture());
-        assertEquals("order-uuid-original", restored.getValue().orderId());
-        assertEquals("cid-original", restored.getValue().clientOrderId());
-        assertEquals(6L, restored.getValue().quantity());
-        assertEquals(6L, restored.getValue().remainingQuantity());
-        assertEquals(42L, restored.getValue().databaseId());
-        assertEquals(OrderStatus.ACCEPTED, restored.getValue().status());
+        Order order = restored.getValue();
+        assertEquals("order-uuid-original", order.orderId());
+        assertEquals("cid-original", order.clientOrderId());
+        assertEquals(3L, order.quantity());
+        assertEquals(1L, order.filledQuantity());
+        assertEquals(2L, order.remainingQuantity());
+        assertEquals(42L, order.databaseId());
+        assertEquals(OrderStatus.PARTIALLY_FILLED, order.status());
 
-        // Reserva por username e somente sobre o saldo ainda não executado.
-        verify(wallet).reserveFunds("ana", new BigDecimal("210.00"));
+        verify(wallet).reserveFunds("ana", new BigDecimal("70.00"));
         assertEquals(1, orderService.findByUser("ana").size());
     }
 
     @Test
     void recoveryUsesSyntheticIdsForLegacyRows() {
         OrderRepository repo = mock(OrderRepository.class);
-        OrderPersistenceService persistence = mock(OrderPersistenceService.class);
         OrderService orderService = new OrderService(mock(OrderValidator.class), mock(OrderProcessor.class));
-        MatchingEngine engine = mock(MatchingEngine.class);
         DatabaseWalletService wallet = mock(DatabaseWalletService.class);
-        MarketMetricsService metrics = mock(MarketMetricsService.class);
 
         OrderEntity legacy = partialOrder();
         legacy.setOrderId(null);
         legacy.setClientOrderId(null);
-        when(repo.findByStatusWithAssetAndUser("ABERTA")).thenReturn(List.of(legacy));
+        when(repo.findAllWithAssetAndUser()).thenReturn(List.of(legacy));
         when(wallet.reserveFunds(anyString(), any())).thenReturn(true);
 
-        OrderRecoveryRunner runner = new OrderRecoveryRunner(
-                repo, persistence, orderService, engine, wallet, metrics);
-        List<Map<String, Object>> recovered = runner.recoverOpenOrders();
+        List<Map<String, Object>> recovered = runner(repo, orderService, mock(MatchingEngine.class), wallet)
+                .recoverOpenOrders();
 
         assertEquals("db-42", recovered.getFirst().get("orderId"));
         assertEquals("recovered-42", recovered.getFirst().get("clientOrderId"));
+    }
+
+    @Test
+    void partialBuyAndCompletedSellAreBothAvailableAfterRecovery() {
+        OrderRepository repo = mock(OrderRepository.class);
+        OrderService orderService = new OrderService(mock(OrderValidator.class), mock(OrderProcessor.class));
+        MatchingEngine engine = mock(MatchingEngine.class);
+        DatabaseWalletService wallet = mock(DatabaseWalletService.class);
+
+        when(repo.findAllWithAssetAndUser()).thenReturn(List.of(partialOrder(), completedSell()));
+        when(wallet.reserveFunds(anyString(), any())).thenReturn(true);
+
+        List<Map<String, Object>> recovered = runner(repo, orderService, engine, wallet).recoverOpenOrders();
+
+        assertEquals(1, recovered.size());
+
+        Order buy = orderService.findById("order-uuid-original").orElseThrow();
+        assertEquals(OrderStatus.PARTIALLY_FILLED, buy.status());
+        assertEquals(3L, buy.quantity());
+        assertEquals(1L, buy.filledQuantity());
+        assertEquals(2L, buy.remainingQuantity());
+
+        Order sell = orderService.findById("order-sell").orElseThrow();
+        assertEquals(OrderStatus.FILLED, sell.status());
+        assertEquals(3L, sell.quantity());
+        assertEquals(3L, sell.filledQuantity());
+        assertEquals(43L, sell.databaseId());
+        assertEquals(1, orderService.findByUser("vendedor").size());
+
+        verify(engine).restoreOrder(buy);
+        verify(engine, never()).restoreOrder(sell);
+        verify(wallet).reserveFunds("ana", new BigDecimal("70.00"));
+        verify(wallet, never()).reserveShares(eq("vendedor"), anyString(), anyLong());
     }
 }

@@ -202,6 +202,82 @@ class LoadAndFaultToleranceTest {
     }
 
     @Test
+    void recoveryKeepsPartialBuyProgressAndCompletedSellInHistory() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String buyerName = "buyer_partial_" + suffix;
+        String sellerName = "seller_partial_" + suffix;
+        BigDecimal price = new BigDecimal("35.00");
+
+        authService.register(buyerName, "senha123");
+        authService.register(sellerName, "senha123");
+        grantShares(sellerName, "PETR4", 5, price);
+
+        String buyClientId = "partial-buy-" + suffix;
+        OrderResult buyAck = orderService.submit(new OrderRequest(
+                buyerName, buyClientId, "PETR4", OrderSide.BUY, 3L, price));
+        Order buyBeforeCrash = awaitProcessed(buyAck.orderId());
+
+        OrderResult sellAck = orderService.submit(new OrderRequest(
+                sellerName, "partial-sell-" + suffix, "PETR4", OrderSide.SELL, 1L, price));
+        Order sellBeforeCrash = awaitOrderStatus(sellAck.orderId(), OrderStatus.FILLED);
+        assertEquals(OrderStatus.PARTIALLY_FILLED,
+                orderService.findById(buyBeforeCrash.orderId()).orElseThrow().status());
+
+        OrderEntity dbBuy = orderRepository.findById(buyBeforeCrash.databaseId()).orElseThrow();
+        OrderEntity dbSell = orderRepository.findById(sellBeforeCrash.databaseId()).orElseThrow();
+        assertEquals(2, dbBuy.getQuantidade());
+        assertEquals(1, dbBuy.getQuantidadeExecutada());
+        assertEquals("ABERTA", dbBuy.getStatus());
+        assertEquals(0, dbSell.getQuantidade());
+        assertEquals(1, dbSell.getQuantidadeExecutada());
+        assertEquals("EXECUTADA", dbSell.getStatus());
+
+        Map<String, Object> report = recoveryRunner.simulateCrashAndRecover();
+        assertEquals("RECOVERED", report.get("status"));
+        assertEquals(1, ((Number) report.get("totalRecoveredOrders")).intValue());
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> details = (List<Map<String, Object>>) report.get("recoveredOrders");
+        assertEquals(1, details.size());
+        assertEquals(3L, ((Number) details.getFirst().get("quantity")).longValue());
+        assertEquals(1L, ((Number) details.getFirst().get("executedQuantity")).longValue());
+        assertEquals(2L, ((Number) details.getFirst().get("remainingQuantity")).longValue());
+        assertEquals("PARTIALLY_FILLED", details.getFirst().get("status"));
+
+        Order buyAfter = orderService.findById(buyBeforeCrash.orderId()).orElseThrow();
+        assertEquals(buyBeforeCrash.orderId(), buyAfter.orderId());
+        assertEquals(buyClientId, buyAfter.clientOrderId());
+        assertEquals(OrderStatus.PARTIALLY_FILLED, buyAfter.status());
+        assertEquals(3L, buyAfter.quantity());
+        assertEquals(1L, buyAfter.filledQuantity());
+        assertEquals(2L, buyAfter.remainingQuantity());
+
+        assertEquals(0, new BigDecimal("70.00").compareTo(walletService.getReservedBalance(buyerName)));
+        assertEquals(0, new BigDecimal("9895.00").compareTo(walletService.getAvailableBalance(buyerName)));
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> bids = (List<Map<String, Object>>) matchingEngine.getBookSnapshot("PETR4").get("bids");
+        assertEquals(2L, ((Number) bids.getFirst().get("quantity")).longValue());
+
+        Order sellAfter = orderService.findById(sellBeforeCrash.orderId()).orElseThrow();
+        assertEquals(OrderStatus.FILLED, sellAfter.status());
+        assertEquals(1L, sellAfter.quantity());
+        assertEquals(1L, sellAfter.filledQuantity());
+        assertTrue(orderService.findByUser(sellerName).stream()
+                .anyMatch(o -> sellBeforeCrash.orderId().equals(o.orderId()) && o.status() == OrderStatus.FILLED));
+
+        OrderResult duplicate = orderService.submit(new OrderRequest(
+                buyerName, buyClientId, "PETR4", OrderSide.BUY, 3L, price));
+        assertEquals(buyBeforeCrash.orderId(), duplicate.orderId());
+        assertEquals(1, orderRepository.findAll().stream()
+                .filter(o -> buyClientId.equals(o.getClientOrderId())).count());
+
+        OrderEntity dbBuyAfterRecovery = orderRepository.findById(buyBeforeCrash.databaseId()).orElseThrow();
+        assertEquals(2, dbBuyAfterRecovery.getQuantidade());
+        assertEquals(1, dbBuyAfterRecovery.getQuantidadeExecutada());
+    }
+
+    @Test
     void loadScenarios5_20_50_100ConcurrentUsers() throws Exception {
         int[] scenarios = {5, 20, 50, 100};
 

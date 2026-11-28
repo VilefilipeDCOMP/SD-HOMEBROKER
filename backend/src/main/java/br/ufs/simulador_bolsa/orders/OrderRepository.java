@@ -9,8 +9,8 @@ import org.springframework.stereotype.Repository;
 @Repository
 public interface OrderRepository extends JpaRepository<OrderEntity, Long> {
 
-    @Query("SELECT o FROM OrderEntity o JOIN FETCH o.ativo JOIN FETCH o.usuario WHERE o.status = :status ORDER BY o.criadoEm ASC")
-    List<OrderEntity> findByStatusWithAssetAndUser(@Param("status") String status);
+    @Query("SELECT o FROM OrderEntity o JOIN FETCH o.ativo JOIN FETCH o.usuario ORDER BY o.criadoEm ASC")
+    List<OrderEntity> findAllWithAssetAndUser();
 
     @Query("SELECT o FROM OrderEntity o JOIN FETCH o.ativo WHERE o.usuario.id = :usuarioId ORDER BY o.criadoEm DESC")
     List<OrderEntity> findByUsuarioIdOrderByCriadoEmDesc(@Param("usuarioId") Long usuarioId);
