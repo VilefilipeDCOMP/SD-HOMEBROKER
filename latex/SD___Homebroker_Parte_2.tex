@@ -1,0 +1,192 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{babel}
+\babelprovide[import=pt-BR,main]{brazilian}
+\usepackage[left=30mm,right=20mm,top=25mm,bottom=25mm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{indentfirst}
+
+\hypersetup{
+  hidelinks,
+  pdftitle={Simulador de bolsa de valores multiplayer - Relatório técnico da Parte 2}
+}
+\setlength{\parindent}{20pt}
+\setlength{\emergencystretch}{2em}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\includegraphics[width=22mm]{figs/logo-ufs1.jpg}\par
+\vspace{5mm}
+{\large Universidade Federal de Sergipe\par}
+{\large Departamento de Computação\par}
+Sistemas Distribuídos -- T01 2026.2\par
+Docente Rafael Oliveira Vasconcelos\par
+
+\vfill
+{\LARGE\bfseries Simulador de bolsa de valores multiplayer\par}
+\vspace{5mm}
+{\large Relatório técnico da Parte 2\par}
+
+\vfill
+Arthur Vinícius Costa Barreto\par
+Bruno Carvalho Santana Rocha\par
+Danilo Campos Deichmann\par
+Filipe Ciríaco Marcelino do Nascimento\par
+Sidnei Silva Gonçalves Junior\par
+
+\vfill
+São Cristóvão -- SE\par
+Novembro de 2026\par
+\end{titlepage}
+
+\section{Introdução}
+
+O simulador permite que vários investidores negociem ativos virtuais pelo mesmo livro de ofertas. Como as ordens podem chegar ao mesmo tempo, o servidor precisa decidir a sequência de processamento, manter os saldos consistentes e recuperar as ordens persistidas após uma falha. A Parte 2 amplia o protótipo com o motor de negociação, a carteira persistente e os investidores automatizados.
+
+O relatório descreve a arquitetura da Parte 2 e apresenta os resultados de integração, carga e recuperação referentes à branch \texttt{main} do repositório.
+
+\section{Arquitetura e comunicação}
+
+A Figura~\ref{fig:arquitetura} mostra os três serviços do Docker Compose. O Nginx entrega o Home Broker ao navegador pela porta externa 8081 (mapeada para a porta interna 80) e encaminha \texttt{/auth} e \texttt{/ws} para o backend na rede interna. O backend usa Java 21 e Spring Boot 4.1.1, com exposição externa na porta 8086 (interna 8080), para processar ordens, atualizar carteiras e executar os agentes. O acesso ao PostgreSQL 17 (porta externa padrão 5433, interna 5432) ocorre via Spring Data JPA. O banco armazena usuários, ativos, posições, ordens e negociações.
+
+\begin{figure}[htbp]
+\centering
+\setlength{\fboxsep}{6pt}
+\begin{tabular}{@{}c@{}}
+  \fbox{\strut Navegador -- Home Broker} \\
+  {\small $\updownarrow$ HTTP e WebSocket} \\
+  \fbox{\strut \texttt{frontend} -- Nginx (8081:80)} \\
+  {\small $\updownarrow$ \texttt{/auth} e \texttt{/ws}} \\
+  \fbox{\strut \texttt{backend} -- Spring Boot 4.1.1 (8086:8080): autenticação, agentes, fila e motor} \\
+  {\small $\updownarrow$ JDBC} \\
+  \fbox{\strut \texttt{postgres} -- PostgreSQL 17 (5433:5432): carteira, ordens e negociações}
+\end{tabular}
+\caption{Comunicação entre o navegador e os serviços do simulador no Docker Compose.}
+\label{fig:arquitetura}
+\end{figure}
+
+O cadastro e o login usam HTTP. O backend emite um JSON Web Token (JWT), que o cliente apresenta ao abrir a sessão STOMP sobre WebSocket. A sessão identifica o investidor para que o servidor associe cada consulta e operação à conta autenticada. O servidor valida ativo, lado, quantidade e preço antes de encaminhar uma nova ordem para processamento. A carteira e as ordens seguem por destinos privados. O tópico \texttt{/topic/market} distribui atualizações do livro, negociações e notícias econômicas.
+
+\clearpage
+\section{Negociação, persistência e recuperação}
+
+O motor dá prioridade ao maior preço de compra e ao menor preço de venda. Para ordens de mesmo preço, a mais antiga tem prioridade. Quando os limites de compra e venda se cruzam, o motor executa a quantidade compatível ao preço da ordem que já estava no livro. A quantidade que sobra pode permanecer aberta. O cancelamento por solicitação exige que a ordem pertença ao investidor autenticado.
+
+O processador reserva saldo para compras e ações para vendas. Uma fila ordena o processamento das requisições concorrentes em uma única instância do backend. Na proposta da Parte 1, previu-se travamento pessimista no banco de dados (\texttt{SELECT ... FOR UPDATE}) para a carteira. Como a execução das ordens ficou serializada na fila da instância única, manteve-se o controle de reservas em memória (via \texttt{ConcurrentHashMap} sincronizado), evitando a sobrecarga de bloqueios pessimistas em linha durante a admissão de ordens. A liquidação efetiva usa uma transação PostgreSQL para atualizar saldos, posições, ordens e histórico de uma só vez, com ordenação canônica pelos identificadores dos usuários para prevenir impasses (\textit{deadlocks}). O preço médio da compra é ponderado pela posição anterior e pela quantidade adquirida. A liberação das reservas em memória, a notificação de carteira e a publicação da negociação ocorrem após a confirmação da transação.
+
+Livro, fila e reservas ficam em memória. Na inicialização, o backend lê as ordens persistidas, reinsere no livro as que continuam abertas e recompõe a reserva pela quantidade restante. A recuperação também devolve ao histórico as ordens concluídas e o progresso das ordens parciais. Ao reconectar, o Home Broker solicita ativos, carteira, livro, ordens e negociações. A interface informa que a sincronização terminou após aplicar as cinco respostas.
+
+\section{Agentes e eventos econômicos}
+
+O perfil \texttt{simulation} ativa \texttt{npc\_conservador} e \texttt{npc\_ativo}. Cada um começa com o saldo inicial do mercado e a carteira vazia. A cada cinco segundos, eles verificam suas posições e ordens. O conservador envia ordens de uma ação, e o ativo envia ordens de até cinco. Os dois usam \texttt{OrderService.submit}, o mesmo serviço que recebe ordens dos jogadores.
+
+Por padrão, a estratégia vende quando há ações disponíveis e compra nos demais casos. A cada dez minutos, o backend sorteia um ativo e gera uma notícia positiva ou negativa. A notícia positiva induz compra com limite 5\% acima da referência. A negativa induz venda com limite 5\% abaixo da referência, quando há posição disponível. O backend publica \texttt{ECONOMIC\_EVENT} em \texttt{/topic/market}. O Home Broker exibe a notícia no feed. A cotação oficial muda com as negociações confirmadas.
+
+Antes de operar, o agente consulta suas ordens por usuário e ativo. Uma ordem recebida, aceita ou parcialmente executada impede um novo envio para o mesmo ativo. A notícia afeta a próxima ordem elegível. A mesma consulta identifica as ordens que o backend recuperou após reiniciar.
+
+\clearpage
+\section{Metodologia e resultados dos testes}
+
+Os ensaios do backend usaram Java 21, Maven Wrapper e PostgreSQL 18.7 em bancos isolados. Os testes do Home Broker rodaram em Node.js. A avaliação utilizou o código disponível na branch \texttt{main} do repositório.
+
+Passaram \textbf{83 de 83 testes do backend} e \textbf{10 de 10 testes do frontend}. A suíte do backend inclui seis testes de concorrência e seis dos NPCs. Nos casos de disputa por saldo ou ações, chegaram 50 solicitações para recursos suficientes para dez ordens. Em cada caso, houve dez aceitações. O reenvio concorrente com o mesmo identificador de cliente produziu uma única ordem. Os testes dos NPCs cobriram cadastro, reação às notícias, preservação de ordens abertas e falha na publicação de uma notícia.
+
+O teste de reconexão com três clientes STOMP autenticados passou em três execuções direcionadas. O volume do ativo MGLU3 era zero antes da negociação. O cliente recebeu volume 15 no evento público e o cliente que voltou a se conectar recebeu volume 15 na consulta de ativos. O teste passou após a espera pela inscrição pública ser movida para o canal em que o broker a registra.
+
+\subsection{Carga e observabilidade}
+
+O teste de carga envia, em paralelo, uma ordem por usuário. Cada ordem solicita cinco ações de VALE3 a R\$~68,00. O cenário intercalou compras e vendas e contou as negociações gravadas no banco. O percentil 95 (P95) mede o tempo entre o envio ao serviço de ordens e a observação da ordem processada com identificador no banco. A vazão divide o número de ordens pelo tempo do lote, até a confirmação das negociações esperadas.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+Usuários & Ordens & Negociações & P95 (ms) & Ordens/s & Heap (MiB) \\
+\midrule
+  5 &   5 &  2 &  88,12 &  47,25 & 65,35 \\
+ 20 &  20 & 10 & 206,08 &  86,88 & 47,84 \\
+ 50 &  50 & 25 & 398,20 & 119,04 & 67,29 \\
+100 & 100 & 50 & 569,98 & 162,94 & 47,36 \\
+\bottomrule
+\end{tabular}
+\caption{Carga no backend em uma execução da suíte da branch \texttt{main}.}
+\end{table}
+
+Nesta execução, o P95 subiu de 88,12 para 569,98\,ms, enquanto a vazão passou de 47,25 para 162,94 ordens por segundo. O aumento da latência é compatível com a espera na fila única em lotes maiores. A memória da JVM foi registrada ao fim de cada lote. Todos os valores correspondem a uma execução local.
+
+Em um ensaio separado, o cliente externo \texttt{TesteCarga.java} enviou 175 compras de PETR4 por STOMP e produziu 175 ordens persistidas. O cenário terminou com zero negócios porque enviou somente compras. Esse script mede o tempo até a primeira resposta STOMP. Os logs permitem acompanhar cada ordem pelo identificador, e \texttt{/metrics} expõe contadores de ordens, negócios, fila e sessões.
+
+\clearpage
+\section{Falhas verificadas e limites observados}
+
+\subsection{Reinício controlado no Docker Compose}
+
+No ensaio de reinício controlado no Docker Compose, o script \texttt{scripts/demo\_falha.ps1} enviou uma compra por STOMP, consultou a carteira e o livro e reiniciou o contêiner do backend. O ambiente usou Docker Compose 5.8.0, PostgreSQL 17 e PowerShell 7.7.0. A interrupção afeta as sessões WebSocket e suspende o processamento de ordens até o backend voltar. O banco permaneceu ativo durante o reinício.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Estado consultado & Antes do reinício & Depois do reinício \\
+\midrule
+Saldo disponível & R\$ 9.650,00 & R\$ 9.650,00 \\
+Saldo reservado & R\$ 350,00 & R\$ 350,00 \\
+Oferta de compra de PETR4 & 10 a R\$ 35,00 & 10 a R\$ 35,00 \\
+\bottomrule
+\end{tabular}
+\caption{Estado observado na demonstração de reinício do backend.}
+\end{table}
+
+O script acompanhou a retomada por \texttt{/system/health}. Quando o backend respondeu, o script abriu outra sessão STOMP e repetiu as consultas. O log registrou uma ordem recuperada, e o PostgreSQL ainda guardava a compra como aberta. No Home Broker, o fechamento da conexão WebSocket aciona a tentativa de reconexão. A suíte da branch \texttt{main} verificou a recuperação e a reconexão por testes automatizados. A observação da tela durante o reinício ficou fora desses ensaios.
+
+\subsection{Recuperação e consistência}
+
+Na suíte da branch \texttt{main}, uma compra de três ações com uma executada voltou com os mesmos identificadores e o mesmo estado parcial. As duas ações restantes voltaram ao livro e determinaram o valor reservado. A venda concluída permaneceu no histórico. Reenviar a compra com o identificador original devolveu a ordem existente. A verificação de migração também cobriu uma venda concluída registrada no formato antigo.
+
+No cenário de falha na gravação de uma ordem, a reserva foi devolvida. A falha na persistência de uma negociação reverteu a liquidação e preservou a reserva da compra que seguia aberta. Em um ensaio anterior da simulação, o reinício recuperou oito ordens dos NPCs, sem duplicatas nos dois ciclos seguintes.
+
+Uma ordem recebida pode se perder se o backend parar antes da persistência. A estratégia de recuperação usa a reconstrução do estado em uma única instância. Na implementação da branch \texttt{main}, se o PostgreSQL recusar especificamente a gravação do cancelamento automático, a ordem pode continuar aberta no banco após a liberação da reserva em memória.
+
+\clearpage
+\section{Execução}
+
+O ambiente requer Docker e Docker Compose. Após clonar o \href{https://github.com/VilefilipeDCOMP/SD-HOMEBROKER}{repositório do projeto}, copie o modelo de ambiente, configure as credenciais do PostgreSQL no arquivo \texttt{.env} e suba os serviços em segundo plano:
+
+\begin{verbatim}
+git clone https://github.com/VilefilipeDCOMP/SD-HOMEBROKER.git
+cd SD-HOMEBROKER
+cp .env.example .env
+docker compose up --build -d
+\end{verbatim}
+
+Para iniciar com os investidores automatizados e os eventos econômicos, ative o perfil \texttt{simulation}. Se os contêineres já estiverem em execução, o mesmo comando aplica o perfil ao backend:
+
+\begin{verbatim}
+SPRING_PROFILES_ACTIVE=simulation docker compose up --build -d
+docker compose logs -f backend
+\end{verbatim}
+
+Nos logs, o registro \texttt{NPC\_ORDER\_SUBMITTED} confirma os envios dos agentes. Os eventos econômicos aparecem no feed do Home Broker e, por padrão, o primeiro ocorre após 10 minutos.
+
+Acesse o Home Broker em \url{http://localhost:8081}. O backend fica acessível pela porta externa 8086 e o PostgreSQL pela porta padrão 5433. Para preparar uma conta vendedora com ações em um ambiente isolado, use o perfil \texttt{demo}; os dois perfis podem ser combinados com \texttt{SPRING\_PROFILES\_ACTIVE=simulation,demo}. Para encerrar os serviços e rodar os testes dos agentes e do frontend a partir da raiz, execute:
+
+\begin{verbatim}
+docker compose down
+(cd backend && bash mvnw -B \
+  -Dtest=NpcAccountsTest,MarketSimulationTest test)
+node frontend/app.test.cjs
+\end{verbatim}
+
+\section{Conclusão}
+
+A Parte 2 integrou o atendimento concorrente de ordens, a liquidação em banco e os agentes ao mesmo fluxo usado pelo Home Broker. Os testes verificaram o casamento em quatro cenários de carga e a manutenção do estado persistido na recuperação. A demonstração no Compose confirmou que o backend pode voltar a servir o livro e a carteira após reiniciar. A fila e as reservas em memória delimitam a estratégia de tolerância a falhas desta versão.
+
+\end{document}

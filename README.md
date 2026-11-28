@@ -30,6 +30,16 @@ Edite o arquivo `.env` e configure as credenciais do PostgreSQL.
 docker compose up --build -d
 ```
 
+#### Ativar os NPCs e os eventos econômicos
+
+Para iniciar com investidores automatizados, use o perfil `simulation` ao subir os serviços. Se a aplicação já estiver em execução, o mesmo comando aplica o perfil ao backend.
+
+```bash
+SPRING_PROFILES_ACTIVE=simulation docker compose up --build -d
+```
+
+Use `docker compose logs -f backend` para acompanhar os envios de ordens dos NPCs (`NPC_ORDER_SUBMITTED`). Os eventos econômicos aparecem no feed do Home Broker. Por padrão, o primeiro evento ocorre após 10 minutos.
+
 ### 4. Acessar o sistema
 
 Acesse http://localhost:8081 no navegador.
@@ -39,3 +49,8 @@ Acesse http://localhost:8081 no navegador.
 ```bash
 docker compose down
 ```
+
+## Relatórios técnicos
+
+- Parte 1: [PDF](latex/SD___Homebroker_Parte_1.pdf) | [LaTeX](latex/SD___Homebroker_Parte_1.tex)
+- Parte 2: [PDF](latex/SD___Homebroker_Parte_2.pdf) | [LaTeX](latex/SD___Homebroker_Parte_2.tex)
