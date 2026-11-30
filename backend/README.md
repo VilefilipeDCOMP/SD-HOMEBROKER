@@ -44,17 +44,16 @@ O PostgreSQL está disponível, mas a persistência da aplicação ainda será i
 
 ## Demonstração de broadcast
 
-Na raiz do repositório, ative o perfil demo:
+Na raiz do repositório, ative a demonstração automática:
 
 ```bash
-SPRING_PROFILES_ACTIVE=demo docker compose up --build -d backend
+SPRING_PROFILES_ACTIVE=demo-auto docker compose up --build -d backend
 ```
 
-Esse perfil publica eventos fictícios MARKET_DEMO em /topic/market
-a cada cinco segundos.
+O perfil publica atualizações do livro e negociações dos NPCs em `/topic/market`. As notícias são publicadas a cada 30 segundos.
 
 Para demonstrar:
-1. Conecte dois clientes STOMP em ws://localhost:8080/ws.
+1. Conecte dois clientes STOMP autenticados em ws://localhost:8086/ws.
 2. Inscreva ambos em /topic/market.
 3. Compare o eventId das mensagens recebidas.
 4. Desconecte um cliente e observe a continuidade no outro.

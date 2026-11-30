@@ -2,11 +2,13 @@ package br.ufs.simulador_bolsa.simulation;
 
 import java.math.BigDecimal;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import br.ufs.simulador_bolsa.auth.entity.User;
 import br.ufs.simulador_bolsa.auth.repository.UserRepository;
@@ -27,12 +29,21 @@ class NpcAccounts {
     }
 
     String ensureAccount(String username) {
-        User user = users.findByUsername(username).orElseGet(() -> users.save(User.builder()
+        return ensureAccount(username, user -> {});
+    }
+
+    @Transactional
+    public String ensureAccount(String username, Consumer<User> initializePortfolio) {
+        User user = users.findByUsername(username).orElseGet(() -> {
+            User created = users.save(User.builder()
                 .username(username)
                 .nome(NPC_NAME)
                 .senhaHash(encoder.encode(UUID.randomUUID().toString()))
                 .saldo(initialBalance)
-                .build()));
+                .build());
+            initializePortfolio.accept(created);
+            return created;
+        });
 
         // O cadastro público pode ter ocupado o nome antes de o perfil ser ativado.
         if (!NPC_NAME.equals(user.getNome())) {

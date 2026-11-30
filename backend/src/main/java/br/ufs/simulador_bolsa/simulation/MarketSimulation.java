@@ -11,6 +11,7 @@ import java.util.stream.Collectors;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -44,6 +45,8 @@ class MarketSimulation {
     private final WalletPort wallet;
     private final OrderService orders;
     private final MarketEventPublisher publisher;
+    @Autowired(required = false)
+    private AutomaticDemo automaticDemo;
     private volatile EconomicEvent currentEvent;
 
     @Scheduled(initialDelayString = "${market.simulation.event-delay-ms:600000}",
@@ -76,6 +79,16 @@ class MarketSimulation {
     void submitOrders() {
         EconomicEvent event = currentEvent;
         List<Asset> availableAssets = catalog.listAll();
+        if (automaticDemo != null) {
+            if (automaticDemo.isReady()) {
+                try {
+                    submitDemoOrders(availableAssets, event);
+                } catch (RuntimeException e) {
+                    log.warn("NPC_DEMO_CYCLE_FAILED", e);
+                }
+            }
+            return;
+        }
         QUANTITIES.forEach((username, quantity) -> {
             try {
                 String userId = accounts.ensureAccount(username);
@@ -94,11 +107,62 @@ class MarketSimulation {
         });
     }
 
+    private void submitDemoOrders(List<Asset> availableAssets, EconomicEvent event) {
+        automaticDemo.ensureAccounts(availableAssets);
+        String conservative = AutomaticDemo.CONSERVATIVE;
+        String active = AutomaticDemo.ACTIVE;
+        Map<String, List<Order>> openOrders = Map.of(
+                conservative, orders.findByUser(conservative).stream().filter(this::isOpen).toList(),
+                active, orders.findByUser(active).stream().filter(this::isOpen).toList());
+        for (Asset asset : availableAssets) {
+            String symbol = asset.symbol();
+            AutomaticDemo.Quote quote = automaticDemo.quoteFor(asset, event);
+            // Libera as reservas dos dois lados antes de enviar ordens com os novos limites.
+            List<Order> outdated = openOrders.values().stream().flatMap(List::stream)
+                    .filter(order -> order.symbol().equals(symbol))
+                    .filter(order -> order.side() != quote.sideFor(order.userId())
+                            || order.price().compareTo(quote.price()) != 0)
+                    .filter(this::isOpen).toList();
+            outdated.forEach(order -> orders.cancelOrder(order.orderId(), order.userId()));
+            if (outdated.stream().anyMatch(this::isOpen)) {
+                continue;
+            }
+
+            submitDemoOrder(conservative, QUANTITIES.get("npc_conservador"), symbol, quote, openOrders);
+            submitDemoOrder(active, QUANTITIES.get("npc_ativo"), symbol, quote, openOrders);
+        }
+    }
+
+    private void submitDemoOrder(String username, long quantity, String symbol, AutomaticDemo.Quote quote,
+            Map<String, List<Order>> openOrders) {
+        if (openOrders.get(username).stream().anyMatch(order -> order.symbol().equals(symbol) && isOpen(order.status()))) {
+            return;
+        }
+        OrderSide side = quote.sideFor(username);
+        submitOrder(username, quantity, symbol, side, quote.price());
+    }
+
     private void submitOrder(String userId, long quantity, Asset asset, EconomicEvent event) {
         String symbol = asset.symbol();
         long availableShares = wallet.getAvailableShares(userId, symbol);
         int impact = event != null && symbol.equals(event.symbol()) ? event.impactPercent() : 0;
         OrderSide side = impact < 0 || (impact == 0 && availableShares > 0) ? OrderSide.SELL : OrderSide.BUY;
+        // A notícia altera o limite do NPC. A cotação oficial vem da negociação.
+        BigDecimal marketPrice = assets.findByTicker(symbol).map(AssetEntity::getPrecoAtual).orElse(asset.currentPrice());
+        submitOrder(userId, quantity, symbol, side, adjustedPrice(marketPrice, impact), availableShares);
+    }
+
+    static BigDecimal adjustedPrice(BigDecimal marketPrice, int impact) {
+        return marketPrice.multiply(BigDecimal.valueOf(100L + impact, 2)).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    private void submitOrder(String userId, long quantity, String symbol, OrderSide side, BigDecimal price) {
+        long availableShares = side == OrderSide.SELL ? wallet.getAvailableShares(userId, symbol) : 0;
+        submitOrder(userId, quantity, symbol, side, price, availableShares);
+    }
+
+    private void submitOrder(String userId, long quantity, String symbol, OrderSide side, BigDecimal price,
+            long availableShares) {
         if (side == OrderSide.SELL) {
             quantity = Math.min(quantity, availableShares);
             if (quantity == 0) {
@@ -106,10 +170,6 @@ class MarketSimulation {
             }
         }
 
-        // A notícia altera o limite do NPC. A cotação oficial vem da negociação.
-        BigDecimal marketPrice = assets.findByTicker(symbol).map(AssetEntity::getPrecoAtual).orElse(asset.currentPrice());
-        BigDecimal price = marketPrice.multiply(BigDecimal.valueOf(100L + impact, 2))
-                .setScale(2, RoundingMode.HALF_UP);
         if (side == OrderSide.BUY && wallet.getAvailableBalance(userId).compareTo(price.multiply(BigDecimal.valueOf(quantity))) < 0) {
             return;
         }
@@ -122,5 +182,9 @@ class MarketSimulation {
 
     private boolean isOpen(OrderStatus status) {
         return status == OrderStatus.RECEIVED || status == OrderStatus.ACCEPTED || status == OrderStatus.PARTIALLY_FILLED;
+    }
+
+    private boolean isOpen(Order order) {
+        return isOpen(order.status());
     }
 }
